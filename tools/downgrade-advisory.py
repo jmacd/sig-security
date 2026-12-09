@@ -30,6 +30,27 @@ ADVISORY_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# An @mention of a GitHub user. The lookbehind keeps it from matching the
+# "@" inside an email address.
+MENTION_RE = re.compile(r"(?<![\w.+-])@[A-Za-z0-9][A-Za-z0-9-]{0,38}\b")
+
+
+def names_a_user(text, reporter_login):
+    """True if text @mentions anyone or names the reporter's bare handle.
+
+    The handle is matched with or without a leading "@" because reporters
+    usually write it bare, as in "Credit: alice".
+    """
+    if MENTION_RE.search(text):
+        return True
+    if not reporter_login:
+        return False
+    return re.search(
+        rf"(?<![A-Za-z0-9_-])@?{re.escape(reporter_login)}(?![A-Za-z0-9_-])",
+        text,
+        flags=re.IGNORECASE,
+    ) is not None
+
 
 def parse_advisory_arg(value):
     """Resolve the positional arg into (repo_or_None, ghsa_id).
@@ -80,10 +101,25 @@ def fetch_advisory(repo, ghsa_id):
 def scrub_description(description, reporter_login):
     """Remove reporter identity and sensitive metadata from description.
 
-    Strips: @mentions of the reporter, "Reported by", "Discovered by",
-    "Submitted by", "Assisted-by" lines, GitHub username references.
+    Strips: whole paragraphs that name a GitHub user, plus "Reported by",
+    "Discovered by", "Submitted by", "Assisted-by" lines.
+
+    A paragraph is removed entirely rather than having the handle replaced,
+    because a handle rarely appears alone: "### Credit: alice (Alice Smith)"
+    also carries a real name that appears nowhere in the advisory metadata,
+    so redacting only the handle would still publish the name.
+
+    This is deliberately conservative and not exhaustive. A "## Credits"
+    heading with handles in later paragraphs loses those paragraphs but may
+    keep the heading. Always review the dry-run output before applying.
     """
-    lines = description.splitlines()
+    # Paragraphs are blank-line separated.
+    paragraphs = [
+        para
+        for para in re.split(r"\n\s*\n", description)
+        if not names_a_user(para, reporter_login)
+    ]
+    lines = "\n\n".join(paragraphs).splitlines()
     scrubbed = []
     for line in lines:
         # Skip lines that attribute the report to someone.
@@ -103,13 +139,6 @@ def scrub_description(description, reporter_login):
         ):
             continue
 
-        # Replace @reporter mentions with generic text.
-        line = re.sub(
-            rf"@{re.escape(reporter_login)}\b",
-            "[reporter]",
-            line,
-            flags=re.IGNORECASE,
-        )
         scrubbed.append(line)
 
     return "\n".join(scrubbed).strip()
